@@ -1,6 +1,7 @@
 """Black-box conversations with the public CLI, including fresh processes per turn."""
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -66,8 +67,44 @@ class FamilyTest(unittest.TestCase):
         self.call("alias","小安","an")
         for value in ["绿茶","红茶"]:
             self.call("remember","an","an","茶",value,"--audience","family")
-        self.assertEqual(self.call("recall","--speaker","min","茶","小安")["facts"],
-                         [{"source":"an","value":"红茶"}])
+        facts = self.call("recall","--speaker","min","茶","小安")["facts"]
+        self.assertEqual([(f["source"], f["value"]) for f in facts], [("an", "红茶")])
+        self.assertTrue(facts[0]["said_at"].endswith("Z"))
+
+    def test_attributed_perspectives_and_out_of_order_import(self):
+        for owner, value, when in [("he", "茉莉花茶", "2026-01-12T12:00:00+08:00"),
+                                   ("lan", "普洱茶", "2026-01-13T11:00:00+08:00")]:
+            self.call("remember", owner, "lan", "茶", value, "--audience", "family", "--said-at", when)
+        for invalid in ["2026-01-13T09:00:00", "2025-12-01T00:00:00Z", "unknown"]:
+            self.call("remember","lan","lan","茶","旧说法","--audience","family","--said-at",invalid,fail=True)
+        facts = self.call("recall", "--speaker", "he", "茶", "妈妈")["facts"]
+        self.assertEqual([(f["source_name"], f["perspective"], f["value"]) for f in facts],
+                         [("林岚", "self_report", "普洱茶"), ("小禾", "other_report", "茉莉花茶")])
+        self.assertEqual(facts[0]["said_at"], "2026-01-13T03:00:00.000000Z")
+
+    def test_listener_enters_while_speaker_stays(self):
+        self.call("remember","he","lan","茶","惊喜礼物里有白茶")
+        def recall(viewer):
+            return self.call("recall","--speaker","he","茶","妈妈",viewer=viewer)["facts"]
+        self.assertEqual(len(recall("he")), 2)
+        self.assertEqual([f["source"] for f in recall(None)], ["lan"])
+
+    def test_upgrade_legacy_database(self):
+        # Recreate the published five-column fact table with both kinds of visibility.
+        with sqlite3.connect(self.db) as db:
+            db.executescript("""
+                ALTER TABLE fact RENAME TO original;
+                CREATE TABLE fact(owner TEXT REFERENCES person(id), subject TEXT REFERENCES person(id),
+                    topic TEXT, audience TEXT, value TEXT, PRIMARY KEY(owner,subject,topic,audience));
+                INSERT INTO fact SELECT owner,subject,topic,audience,value FROM original;
+                DROP TABLE original;
+            """)
+        old = self.call("recall","--speaker","he","茶","妈妈")["facts"][0]
+        self.assertIsNone(old["said_at"])
+        self.assertEqual(old["value"], "茉莉花茶")
+        self.assertEqual(self.call("recall","--speaker","he","礼物","妈妈")["facts"], [])
+        self.call("remember","lan","lan","茶","白茶","--audience","family")
+        self.assertEqual(self.call("recall","--speaker","he","茶","妈妈")["facts"][0]["value"], "白茶")
 
 
 if __name__ == "__main__":

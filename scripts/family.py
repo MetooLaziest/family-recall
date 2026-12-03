@@ -1,5 +1,6 @@
 """One trusted local database per household. CLI output is UTF-8 JSON."""
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import sqlite3
@@ -17,9 +18,33 @@ CREATE TABLE IF NOT EXISTS alias (
 CREATE TABLE IF NOT EXISTS fact (
     owner TEXT NOT NULL REFERENCES person(id), subject TEXT NOT NULL REFERENCES person(id),
     topic TEXT NOT NULL, audience TEXT NOT NULL CHECK(audience IN ('private','family')),
-    value TEXT NOT NULL, PRIMARY KEY(owner,subject,topic,audience));
+    value TEXT NOT NULL, said_at TEXT, PRIMARY KEY(owner,subject,topic,audience));
 """
 COMPOUNDS = {"外婆": ("妈妈", "妈妈"), "奶奶": ("爸爸", "妈妈")}
+
+
+def timestamp(raw):
+    if raw == "unknown":
+        return None
+    if raw == "now":
+        moment = datetime.now(timezone.utc)
+    else:
+        moment = datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+        if moment.tzinfo is None:
+            raise ValueError("--said-at 需要带时区的时间，或使用 unknown")
+    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def prepare(db):
+    db.executescript(SCHEMA)
+    def has_time():
+        return any(row[1] == "said_at" for row in db.execute("PRAGMA table_info(fact)"))
+    if not has_time():
+        # Another process may have completed the upgrade while we waited for the lock.
+        db.execute("BEGIN IMMEDIATE")
+        if not has_time():
+            db.execute("ALTER TABLE fact ADD COLUMN said_at TEXT")
+        db.commit()
 
 
 def matches(db, speaker, label, include_names):
@@ -67,7 +92,7 @@ def demo(db):
         ("yuan","妈妈","qin"), ("yuan","老婆","lan"), ("min","女儿","lan"),
         ("qin","媳妇","lan"), ("he","阿岚","lan"), ("yuan","岚岚","lan"),
         ("min","宝宝","he"), ("min","宝宝","lan")])
-    db.executemany("INSERT INTO fact VALUES (?,?,?,?,?)", [
+    db.executemany("INSERT INTO fact(owner,subject,topic,audience,value) VALUES (?,?,?,?,?)", [
         ("lan","lan","茶","family","茉莉花茶"), ("min","min","茶","family","普洱茶"),
         ("he","lan","礼物","private","小禾打算送妈妈一只茶杯")])
     return {"status":"ok","fixture":"虚构三代家庭"}
@@ -93,19 +118,28 @@ def run(db, args):
                 raise ValueError("待更正的旧关系不存在")
         db.execute("INSERT OR IGNORE INTO link VALUES (?,?,?)", (args.origin, args.label, args.target))
     elif cmd == "remember":
-        db.execute("""INSERT INTO fact VALUES (?,?,?,?,?) ON CONFLICT(owner,subject,topic,audience)
-                      DO UPDATE SET value=excluded.value""",
-                   (args.owner, args.subject, args.topic, args.audience, args.value))
+        changed = db.execute("""INSERT INTO fact(owner,subject,topic,audience,value,said_at)
+                      VALUES (?,?,?,?,?,?) ON CONFLICT(owner,subject,topic,audience)
+                      DO UPDATE SET value=excluded.value, said_at=excluded.said_at
+                      WHERE fact.said_at IS NULL OR excluded.said_at >= fact.said_at""",
+                   (args.owner, args.subject, args.topic, args.audience, args.value, timestamp(args.said_at)))
+        if not changed.rowcount:
+            raise ValueError("该来源已有时间更新的说法，或传入的发言时间未知；保留原记录")
     else:
         result = resolve(db, args.speaker, args.path)
         if cmd == "recall" and result["status"] == "ok":
             # A known speaker is enough for kinship resolution. Private recall also
             # needs a trusted host to identify the sole listener for this turn.
             viewer = os.environ.get("FAMILY_RECALL_VIEWER")
-            rows = db.execute("""SELECT owner,value FROM fact WHERE subject=? AND topic=?
-                AND (audience='family' OR (owner=? AND owner=?)) ORDER BY owner,audience""",
+            rows = db.execute("""SELECT owner,person.name,value,said_at FROM fact
+                JOIN person ON person.id=fact.owner WHERE subject=? AND topic=?
+                AND (audience='family' OR (owner=? AND owner=?))
+                ORDER BY said_at DESC, owner, audience""",
                 (result["id"], args.topic, viewer, args.speaker))
-            result["facts"] = [{"source": owner, "value": value} for owner, value in rows]
+            result["facts"] = [
+                {"source": owner, "source_name": name, "value": value, "said_at": said_at,
+                 "perspective": "self_report" if owner == result["id"] else "other_report"}
+                for owner, name, value, said_at in rows]
         return result
     return {"status":"ok"}
 
@@ -125,12 +159,13 @@ def main():
             parser.add_argument("--speaker")
         if name == "remember":
             parser.add_argument("--audience", choices=["private","family"], default="private")
+            parser.add_argument("--said-at", default="now", help="发言时间：带时区的 ISO 8601、now 或 unknown")
     args = p.parse_args()
     os.umask(0o077)
     db = sqlite3.connect(args.db)
     try:
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript(SCHEMA)
+        prepare(db)
         db.execute("BEGIN" if args.command in ("resolve","recall") else "BEGIN IMMEDIATE")
         result = run(db, args)
         db.commit()
